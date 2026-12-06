@@ -1,6 +1,7 @@
-# مالك المقهى يعاين التطبيقات من TestFlight فقط: لا يدخل حسابك ولا يرى الكود، ويرسل ملاحظاته لك.
+# مالك المقهى يعاين التطبيقات من TestFlight برابط دعوة (يرسله لك الـWorkflow مشفّراً وتبعثه أنت بالواتس).
+# لا يدخل حسابك ولا يرى الكود، وملاحظاته توصل إيميلك أنت فقط. الرابط يسمح بعدد محدود (5 أشخاص).
 # بالدفع إلى main يعمل بوضع check (قراءة فقط، لا يغيّر شيئاً). للإرسال: Run workflow ثم mode = send.
-# الأسرار المطلوبة في هذا المستودع: OWNER_EMAILS (إيميل المالك) و TF_CONTACT (الاسم الأول | الأخير | الجوال | الإيميل).
+# بيانات التواصل مع Apple من السر TF_CONTACT، وإن غاب فمن تطبيق الزبائن (CONTACT_FROM).
 # اختياري: TF_DEMO_USER و TF_DEMO_PASS (حساب تجريبي لمراجعي Apple إن طلب التطبيق تسجيل دخول).
 name: TestFlight — Owner (view only)
 
@@ -41,11 +42,11 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
-          OWNER_EMAILS: ${{ secrets.OWNER_EMAILS }}
           TF_CONTACT: ${{ secrets.TF_CONTACT }}
           TF_DEMO_USER: ${{ secrets.TF_DEMO_USER }}
           TF_DEMO_PASS: ${{ secrets.TF_DEMO_PASS }}
           BUNDLE_PREFIX: ${{ vars.BUNDLE_PREFIX || 'com.whyroasteryco' }}
+          CONTACT_FROM: ${{ format('{0}.why', vars.BUNDLE_PREFIX || 'com.whyroasteryco') }}
           MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'check' }}
           APPS: ${{ github.event_name == 'workflow_dispatch' && inputs.apps || 'orderdesk,management,delivery' }}
         run: |

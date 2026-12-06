@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""TestFlight for the owner of the business: view-only access through an external group (standard library only).
+"""TestFlight for the owner of the business: view-only access through an invitation link (standard library only).
 
   python3 testflight_owner.py check APPS     reads App Store Connect and reports; changes nothing.
   python3 testflight_owner.py send  APPS     makes it happen for each app (safe to run again):
         test information and the review contact (only the empty fields are filled, nothing you wrote is overwritten),
-        the external group «Owner» (no public link), the newest installable build in it, the owner's email as a tester,
-        and the build sent to TestFlight App Review. When Apple has approved it, the invitation goes out.
+        the external group «Owner» with an invitation link that lets in only a few people (LINK_LIMIT, 5 by default),
+        the newest installable build in it, and the build sent to TestFlight App Review. The link works once Apple
+        has approved the build. The link is printed only locked (LINK-SEALED|...), never in plain text.
 
 APPS: bundle IDs, or suffixes joined to BUNDLE_PREFIX, separated by commas.
 
@@ -14,10 +15,12 @@ only install the build and send notes (Share Beta Feedback) to the feedback emai
 
 From the environment (GitHub secrets; this repository may be public, so nothing personal is ever written in a file or in a log):
   ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_FILE  the App Store Connect API key (never printed)
-  OWNER_EMAILS   the owner's email (several: one per line, or separated by commas)           [send]
-  TF_CONTACT     four lines or parts split by |: first name, last name, mobile (+966...), email — the review contact
-                 and the address that receives the owner's notes                              [send]
+  TF_CONTACT     optional: four lines or parts split by |: first name, last name, mobile (+966...), email — the review
+                 contact and the address that receives the owner's notes
+  CONTACT_FROM   optional: bundle ID of another app of yours whose review contact is already complete; used when there is no TF_CONTACT
+  OWNER_EMAILS   optional: emails to invite directly as well (one per line, or separated by commas)
   TF_DEMO_USER, TF_DEMO_PASS   optional: a demo sign-in for Apple's reviewers, if the app asks for a login
+  LINK_LIMIT     optional: how many people the link lets in (default 5)
   BUNDLE_PREFIX  optional, for suffixes (for example com.whyroasteryco)
 """
 
@@ -111,7 +114,23 @@ def token():
             return "%s.%s" % (msg.decode(), b64u(r.to_bytes(32, "big") + s.to_bytes(32, "big")))
 
 
+import subprocess
+import tempfile
+
 GROUP = os.environ.get("OWNER_GROUP") or "Owner"
+LINK_LIMIT = int(os.environ.get("LINK_LIMIT") or 5)      # how many people the invitation link lets in
+# The invitation link is locked with this public key before it is printed: the log of a public repository is public,
+# and only the holder of the private key (Claude, for the owner of the apps) can open the lock.
+SEAL_PUBLIC_KEY = """-----BEGIN PUBLIC KEY-----
+MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsLDkzrXOAkxpCM5kn/CT
+4ry6s9WMnJoW4aydqGCHpcOQvLsIoy/4cmtPqlGdSQbaEXXtVeSQ6YsQeHHZ+Jks
+sPfzT+aJQqjvkaoPYmaWBpFQslj9TNOBFjIYyf5qvP3VAZLe8WGpzB2GpzlJNIEs
+X5sOGSSk+Ml16sLO2tqspiuPxWxMKcO8pcWZyRmfQJTedCJRI1GNHbzuHacThMYd
+UIoe/MrMqUYgntEwjgwJMUu03FFmiIliD832dQriXKB57B4Cn7WErLSnOgWUpPel
+Cys0u6xVNcNJMXmpcgtOHrLKppUG1/Y/+E0TkaS9ici5jQumLggjb7Oku8uwul3b
+pQIDAQAB
+-----END PUBLIC KEY-----
+"""
 
 DESCRIPTION = ("نسخة تجريبية لمعاينة التطبيق قبل الإطلاق. تصفّح الشاشات، وإذا عندك ملاحظة أو تعديل أرسله من داخل TestFlight "
                "(Share Beta Feedback).\n"
@@ -258,7 +277,9 @@ def gather(tok, app):
         a = attrs(g)
         n, states = tester_stats(tok, g["id"])
         st["groups"].append({"id": g["id"], "name": a.get("name"), "internal": bool(a.get("isInternalGroup")),
-                             "link": bool(a.get("publicLinkEnabled")), "testers": n, "states": states})
+                             "link": bool(a.get("publicLinkEnabled")),
+                             "limit": a.get("publicLinkLimit") if a.get("publicLinkLimitEnabled") else None,
+                             "testers": n, "states": states})
     st["locs"] = call(tok, "apps/%s/betaAppLocalizations?limit=50" % aid).get("data", [])
     st["review"] = call(tok, "apps/%s/betaAppReviewDetail" % aid).get("data") or {}
     fit = [b for b in st["builds"] if usable(b) and b["audience"] != "INTERNAL_ONLY"]
@@ -292,6 +313,50 @@ def issues(st):
     return out
 
 
+# ------------------------------------------------------------------------------------------------- invitation link
+
+def seal(text):
+    """text locked with SEAL_PUBLIC_KEY (RSA-OAEP, through openssl), as one line of base64; None if it cannot be done."""
+    try:
+        with tempfile.TemporaryDirectory() as d:
+            kf = os.path.join(d, "k.pem")
+            with open(kf, "w") as f:
+                f.write(SEAL_PUBLIC_KEY)
+            p = subprocess.run(["openssl", "pkeyutl", "-encrypt", "-pubin", "-inkey", kf, "-pkeyopt", "rsa_padding_mode:oaep",
+                                "-pkeyopt", "rsa_oaep_md:sha256", "-pkeyopt", "rsa_mgf1_md:sha256"],
+                               input=text.encode(), capture_output=True, timeout=30)
+        return base64.b64encode(p.stdout).decode() if p.returncode == 0 and p.stdout else None
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def group_link(tok, gid, tries=6):
+    """The group's public link (Apple may need a moment to give it), or None if the link is off."""
+    for i in range(tries):
+        a = attrs(call(tok, "betaGroups/" + gid).get("data"))
+        if not a.get("publicLinkEnabled"):
+            return None
+        if a.get("publicLink"):
+            return a["publicLink"]
+        time.sleep(5)
+    return None
+
+
+def emit_link(tok, name, bundle, gid):
+    """Print the invitation link, but only locked: LINK-SEALED|bundle|name|code. True if there is a link."""
+    link = group_link(tok, gid)
+    if not link:
+        print("   (this group has no public link: it is OFF in App Store Connect → TestFlight → «%s»)" % GROUP)
+        return False
+    print("::add-mask::" + link)
+    sealed = seal(link)
+    if sealed:
+        print("   LINK-SEALED|%s|%s|%s" % (bundle, name, sealed))
+    else:
+        print("::warning::could not lock the invitation link here; copy it from App Store Connect → TestFlight → «%s» → Public Link" % GROUP)
+    return True
+
+
 # ------------------------------------------------------------------------------------------------------------ check
 
 def show(st, cfg):
@@ -313,7 +378,8 @@ def show(st, cfg):
         mix = ", ".join("%s %d" % kv for kv in sorted(g["states"].items()))
         print("   group «%s»: %s, testers: %s%s, public link: %s" % (g["name"], "internal" if g["internal"] else "external",
                                                                  "?" if g["testers"] is None else g["testers"],
-                                                                 " (%s)" % mix if mix else "", "on" if g["link"] else "off"))
+                                                                 " (%s)" % mix if mix else "",
+                                                                 ("on, limit %s" % (g["limit"] or "none")) if g["link"] else "off"))
     if st["fit"]:
         print("   newest installable build %s: TestFlight App Review: %s; external state: %s" % (
             label(st["fit"]), st["beta"][0] or "not sent", st["beta"][1] or "?"))
@@ -325,8 +391,8 @@ def show(st, cfg):
 
 def check(apps, cfg):
     print("secrets here: OWNER_EMAILS %s; TF_CONTACT %s; demo sign-in %s" % (
-        "%d address(es)" % len(cfg["emails"]) if cfg["emails"] else "MISSING",
-        "complete" if cfg["contact"] else "MISSING or incomplete",
+        "%d address(es)" % len(cfg["emails"]) if cfg["emails"] else "none (link only)",
+        ("complete (taken from %s)" % cfg["contact_from"] if cfg["contact_from"] else "complete") if cfg["contact"] else "MISSING or incomplete",
         "set" if cfg["demo"] else "not set"))
     rows, bad = [], 0
     for bundle in apps:
@@ -339,11 +405,14 @@ def check(apps, cfg):
             continue
         st = gather(tok, app)
         show(st, cfg)
+        for g in st["groups"]:
+            if g["name"] == GROUP and not g["internal"] and g["link"]:
+                emit_link(tok, st["name"], bundle, g["id"])
         todo = issues(st)
         rev = ("مراجعة Apple: %s" % (st["beta"][0] or "لم تُرسل")) if st["fit"] else ""
         rows.append("| %s | %s | %s |" % (st["name"], st["fit"] and label(st["fit"]) or "—", "؛ ".join(todo) or ("جاهز · " + rev)))
-    summary(["## فحص TestFlight للمالك", "", "- OWNER_EMAILS: %s" % ("موجود" if cfg["emails"] else "ناقص"),
-             "- TF_CONTACT: %s" % ("موجود" if cfg["contact"] else "ناقص"), "", "| التطبيق | أحدث بناء | الحالة |", "|---|---|---|"] + rows)
+    summary(["## فحص TestFlight للمالك", "", "- بيانات التواصل مع Apple: %s" % ("موجودة" if cfg["contact"] else "ناقصة"),
+             "", "| التطبيق | أحدث بناء | الحالة |", "|---|---|---|"] + rows)
     return bad
 
 
@@ -354,7 +423,7 @@ def ensure_test_info(tok, st, email):
     aid = st["id"]
     if not st["locs"]:
         if not email:
-            raise Fail("test information is empty and the secret TF_CONTACT (its email is the feedback address) is missing")
+            raise Fail("test information is empty and there is no contact for the feedback email (secret TF_CONTACT, or CONTACT_FROM)")
         call(tok, "betaAppLocalizations", {"data": {"type": "betaAppLocalizations",
              "attributes": {"locale": st["loc"], "description": DESCRIPTION, "feedbackEmail": email},
              "relationships": {"app": {"data": {"type": "apps", "id": aid}}}}})
@@ -366,7 +435,7 @@ def ensure_test_info(tok, st, email):
             patch["description"] = DESCRIPTION
         if blank(a.get("feedbackEmail")):
             if not email:
-                raise Fail("the feedback email is empty and the secret TF_CONTACT is missing")
+                raise Fail("the feedback email is empty and there is no contact for it (secret TF_CONTACT, or CONTACT_FROM)")
             patch["feedbackEmail"] = email
         if patch:
             call(tok, "betaAppLocalizations/" + x["id"], {"data": {"type": "betaAppLocalizations", "id": x["id"], "attributes": patch}}, method="PATCH")
@@ -393,7 +462,8 @@ def ensure_review_detail(tok, st, cfg):
     merged = dict(a)
     merged.update(patch)
     if not contact_complete({"attributes": merged}):
-        raise Fail("the review contact is incomplete and the secret TF_CONTACT is missing or incomplete (first name | last name | mobile | email)")
+        raise Fail("the review contact is incomplete and there is no TF_CONTACT secret (first name | last name | mobile | email) "
+                   "or CONTACT_FROM app to take it from")
 
 
 def ensure_what_to_test(tok, loc, bid):
@@ -414,9 +484,10 @@ def ensure_group(tok, st):
         if not g["internal"] and g["name"] == GROUP:
             return g["id"], False
     g = call(tok, "betaGroups", {"data": {"type": "betaGroups",
-             "attributes": {"name": GROUP, "publicLinkEnabled": False, "feedbackEnabled": True},
+             "attributes": {"name": GROUP, "feedbackEnabled": True, "publicLinkEnabled": True,
+                            "publicLinkLimitEnabled": True, "publicLinkLimit": LINK_LIMIT},
              "relationships": {"app": {"data": {"type": "apps", "id": st["id"]}}}}})["data"]
-    print("   made the external group «%s» (no public link)" % GROUP)
+    print("   made the external group «%s» with an invitation link (up to %d people)" % (GROUP, LINK_LIMIT))
     return g["id"], True
 
 
@@ -519,25 +590,25 @@ def send_app(bundle, cfg):
 
     gid, _ = ensure_group(tok, st)
     ensure_build_in_group(tok, gid, bid)
-    ensure_testers(tok, gid, cfg["emails"])
+    if cfg["emails"]:
+        ensure_testers(tok, gid, cfg["emails"])
+    has_link = emit_link(tok, st["name"], bundle, gid)
     state, fresh = submit_for_review(tok, bid)
     print("   TestFlight App Review: %s%s" % (state, " (sent now)" if fresh else ""))
 
     ext = attrs(beta_detail(tok, bid)).get("externalBuildState")
     invited = 0
-    if state == "APPROVED" or ext == "IN_BETA_TESTING":
+    if cfg["emails"] and (state == "APPROVED" or ext == "IN_BETA_TESTING"):
         invited = invite_waiting(tok, aid, gid, cfg["emails"])
         if invited:
             print("   invitation sent to %d tester(s)" % invited)
     if state == "REJECTED":
         print("::warning::Apple's beta review REJECTED this build: open App Store Connect → TestFlight → the build to read why. "
               "A demo sign-in (secrets TF_DEMO_USER / TF_DEMO_PASS) is the usual fix for apps that ask for a login.")
-    return {"name": st["name"], "build": label(b), "review": state, "external": ext, "invited": invited}
+    return {"name": st["name"], "build": label(b), "review": state, "external": ext, "invited": invited, "link": has_link}
 
 
 def send(apps, cfg):
-    if not cfg["emails"]:
-        die("The secret OWNER_EMAILS is empty: put the owner's email there (several: one per line).")
     rows, bad = [], 0
     for bundle in apps:
         try:
@@ -551,8 +622,8 @@ def send(apps, cfg):
             print("::error::%s: App Store Connect said %s for %s: %s" % (bundle, e.code, e.path, e.text))
             rows.append("| %s | — | ❌ %s | |" % (bundle, e.code))
             bad += 1
-    summary(["## TestFlight للمالك", "",
-             "المالك يستقبل دعوة على إيميله بعد موافقة Apple على البناء (غالباً خلال يوم). هو لا يرى حسابك ولا الكود.", "",
+    summary(["## TestFlight للمالك (برابط دعوة)", "",
+             "رابط الدعوة محجوب في السجل لأن المستودع عام، ويوصلك من Claude. لا يعمل الرابط إلا بعد موافقة Apple على البناء (غالباً خلال يوم).", "",
              "| التطبيق | البناء | مراجعة Apple | الحالة |", "|---|---|---|---|"] + rows)
     return bad
 
@@ -586,7 +657,26 @@ def config():
     for v in emails + [x for x in (contact or ())[2:]] + list(demo or ()):
         if len(v) >= 4:
             print("::add-mask::" + v)
-    return {"emails": emails, "contact": contact, "demo": demo}
+    return {"emails": emails, "contact": contact, "contact_from": None, "demo": demo}
+
+
+def resolve_contact(cfg):
+    """No TF_CONTACT secret in this repository: use the review contact you already gave Apple for another app of yours
+    (the app named in CONTACT_FROM). Nothing is printed."""
+    src = os.environ.get("CONTACT_FROM", "").strip()
+    if cfg["contact"] or not src:
+        return
+    tok = token()
+    app = find_app(tok, src)
+    if not app:
+        return
+    rd = call(tok, "apps/%s/betaAppReviewDetail" % app["id"]).get("data") or {}
+    if contact_complete(rd):
+        a = attrs(rd)
+        cfg["contact"] = (a["contactFirstName"], a["contactLastName"], a["contactPhone"], a["contactEmail"])
+        cfg["contact_from"] = src
+        for v in cfg["contact"][2:]:
+            print("::add-mask::" + v)
 
 
 def main(argv):
@@ -605,6 +695,7 @@ def main(argv):
     if mode not in ("check", "send") or not apps:
         sys.exit(__doc__)
     cfg = config()
+    resolve_contact(cfg)
     bad = check(apps, cfg) if mode == "check" else send(apps, cfg)
     return 1 if bad else 0
 
