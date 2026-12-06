@@ -1,0 +1,57 @@
+# مالك المقهى يعاين التطبيقات من TestFlight فقط: لا يدخل حسابك ولا يرى الكود، ويرسل ملاحظاته لك.
+# بالدفع إلى main يعمل بوضع check (قراءة فقط، لا يغيّر شيئاً). للإرسال: Run workflow ثم mode = send.
+# الأسرار المطلوبة في هذا المستودع: OWNER_EMAILS (إيميل المالك) و TF_CONTACT (الاسم الأول | الأخير | الجوال | الإيميل).
+# اختياري: TF_DEMO_USER و TF_DEMO_PASS (حساب تجريبي لمراجعي Apple إن طلب التطبيق تسجيل دخول).
+name: TestFlight — Owner (view only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "check = فحص فقط ولا يغيّر شيئاً · send = أرسل للمالك"
+        type: choice
+        options: [check, send]
+        default: check
+      apps:
+        description: "التطبيقات (مفصولة بفاصلة): orderdesk و management و delivery، و why هو تطبيق الزبائن"
+        type: string
+        default: "orderdesk,management,delivery"
+  push:
+    branches: [main]
+    paths:
+      - .github/scripts/testflight_owner.py
+      - .github/workflows/testflight-owner.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: testflight-owner
+  cancel-in-progress: false
+
+jobs:
+  owner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: TestFlight للمالك
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          OWNER_EMAILS: ${{ secrets.OWNER_EMAILS }}
+          TF_CONTACT: ${{ secrets.TF_CONTACT }}
+          TF_DEMO_USER: ${{ secrets.TF_DEMO_USER }}
+          TF_DEMO_PASS: ${{ secrets.TF_DEMO_PASS }}
+          BUNDLE_PREFIX: ${{ vars.BUNDLE_PREFIX || 'com.whyroasteryco' }}
+          MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.mode || 'check' }}
+          APPS: ${{ github.event_name == 'workflow_dispatch' && inputs.apps || 'orderdesk,management,delivery' }}
+        run: |
+          set -eu
+          umask 077
+          KEY="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$KEY"' EXIT
+          printf '%s\n' "$ASC_KEY_P8" > "$KEY"
+          ASC_KEY_FILE="$KEY" python3 .github/scripts/testflight_owner.py "$MODE" "$APPS"
