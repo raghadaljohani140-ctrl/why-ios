@@ -223,13 +223,29 @@ def beta_detail(tok, bid):
         return {}
 
 
-def count_testers(tok, gid):
+def tester_stats(tok, gid):
+    """(how many testers, how many in each state) of a group; (None, {}) if Apple will not say."""
     try:
         r = call(tok, "betaGroups/%s/betaTesters?limit=200" % gid)
     except Api:
-        return None
+        return None, {}
+    states = {}
+    for x in r.get("data", []):
+        k = attrs(x).get("state") or "?"
+        states[k] = states.get(k, 0) + 1
     total = ((r.get("meta") or {}).get("paging") or {}).get("total")
-    return total if total is not None else len(r.get("data", []))
+    return (total if total is not None else len(r.get("data", []))), states
+
+
+def review_state(tok, bid):
+    """Where the build stands with TestFlight App Review: (review state or None, external build state or None)."""
+    try:
+        cur = (call(tok, "builds/%s/betaAppReviewSubmission" % bid) or {}).get("data")
+    except Api as e:
+        if e.code != 404:
+            raise
+        cur = None
+    return (attrs(cur).get("betaReviewState") if cur else None), attrs(beta_detail(tok, bid)).get("externalBuildState")
 
 
 def gather(tok, app):
@@ -240,10 +256,14 @@ def gather(tok, app):
     st["groups"] = []
     for g in call(tok, "apps/%s/betaGroups?limit=200" % aid).get("data", []):
         a = attrs(g)
+        n, states = tester_stats(tok, g["id"])
         st["groups"].append({"id": g["id"], "name": a.get("name"), "internal": bool(a.get("isInternalGroup")),
-                             "link": bool(a.get("publicLinkEnabled")), "testers": count_testers(tok, g["id"])})
+                             "link": bool(a.get("publicLinkEnabled")), "testers": n, "states": states})
     st["locs"] = call(tok, "apps/%s/betaAppLocalizations?limit=50" % aid).get("data", [])
     st["review"] = call(tok, "apps/%s/betaAppReviewDetail" % aid).get("data") or {}
+    fit = [b for b in st["builds"] if usable(b) and b["audience"] != "INTERNAL_ONLY"]
+    st["fit"] = fit[0] if fit else None
+    st["beta"] = review_state(tok, fit[0]["id"]) if fit else (None, None)
     return st
 
 
@@ -290,8 +310,13 @@ def show(st, cfg):
     if not st["builds"]:
         print("   no builds")
     for g in st["groups"]:
-        print("   group «%s»: %s, testers: %s, public link: %s" % (g["name"], "internal" if g["internal"] else "external",
-                                                                 "?" if g["testers"] is None else g["testers"], "on" if g["link"] else "off"))
+        mix = ", ".join("%s %d" % kv for kv in sorted(g["states"].items()))
+        print("   group «%s»: %s, testers: %s%s, public link: %s" % (g["name"], "internal" if g["internal"] else "external",
+                                                                 "?" if g["testers"] is None else g["testers"],
+                                                                 " (%s)" % mix if mix else "", "on" if g["link"] else "off"))
+    if st["fit"]:
+        print("   newest installable build %s: TestFlight App Review: %s; external state: %s" % (
+            label(st["fit"]), st["beta"][0] or "not sent", st["beta"][1] or "?"))
     print("   test information: %s; review contact: %s" % ("complete" if test_info_complete(st) else "incomplete",
                                                           "complete" if contact_complete(st["review"]) else "incomplete"))
     for i in issues(st):
@@ -315,7 +340,8 @@ def check(apps, cfg):
         st = gather(tok, app)
         show(st, cfg)
         todo = issues(st)
-        rows.append("| %s | %s | %s |" % (st["name"], st["builds"] and label(st["builds"][0]) or "—", "؛ ".join(todo) or "جاهز"))
+        rev = ("مراجعة Apple: %s" % (st["beta"][0] or "لم تُرسل")) if st["fit"] else ""
+        rows.append("| %s | %s | %s |" % (st["name"], st["fit"] and label(st["fit"]) or "—", "؛ ".join(todo) or ("جاهز · " + rev)))
     summary(["## فحص TestFlight للمالك", "", "- OWNER_EMAILS: %s" % ("موجود" if cfg["emails"] else "ناقص"),
              "- TF_CONTACT: %s" % ("موجود" if cfg["contact"] else "ناقص"), "", "| التطبيق | أحدث بناء | الحالة |", "|---|---|---|"] + rows)
     return bad
